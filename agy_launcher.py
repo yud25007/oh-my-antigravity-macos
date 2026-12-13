@@ -130,7 +130,8 @@ def ensure_ca(certs_dir: str):
 
     if os.path.isfile(cert_path) and os.path.isfile(key_path):
         try:
-            ca_cert = x509.load_pem_x509_certificate(open(cert_path, "rb").read())
+            with open(cert_path, "rb") as fh:
+                ca_cert = x509.load_pem_x509_certificate(fh.read())
             ca_key = _load_key(key_path)
             if ca_cert.not_valid_after_utc - datetime.now(timezone.utc) > timedelta(days=30):
                 log(f"[证书] 复用已有本地根 CA：{cert_path}")
@@ -160,8 +161,10 @@ def ensure_ca(certs_dir: str):
         )
         .sign(ca_key, hashes.SHA256())
     )
-    open(cert_path, "wb").write(_dumps_pem(ca_cert, "cert"))
-    open(key_path, "wb").write(_dumps_pem(ca_key, "key"))
+    with open(cert_path, "wb") as fh:
+        fh.write(_dumps_pem(ca_cert, "cert"))
+    with open(key_path, "wb") as fh:
+        fh.write(_dumps_pem(ca_key, "key"))
     os.chmod(key_path, 0o600)
     log(f"[证书] 已生成新的本地根 CA（RSA-2048 / 10 年）：{cert_path}")
     return ca_cert, ca_key, cert_path
@@ -169,7 +172,8 @@ def ensure_ca(certs_dir: str):
 
 def _load_key(path: str):
     from cryptography.hazmat.primitives import serialization
-    return serialization.load_pem_private_key(open(path, "rb").read(), password=None)
+    with open(path, "rb") as fh:
+        return serialization.load_pem_private_key(fh.read(), password=None)
 
 
 class LeafIssuer:
@@ -183,7 +187,8 @@ class LeafIssuer:
         self._lock = threading.Lock()
         self._cache: dict[str, str] = {}
         if not os.path.isfile(self.key_path):
-            open(self.key_path, "wb").write(_dumps_pem(_rsa_key(), "key"))
+            with open(self.key_path, "wb") as fh:
+                fh.write(_dumps_pem(_rsa_key(), "key"))
             os.chmod(self.key_path, 0o600)
         self.key = _load_key(self.key_path)
 
@@ -267,7 +272,7 @@ def parse_upstream(spec: str) -> tuple[str, str, int] | None:
         return None
     if "://" not in s:
         s = "http://" + s
-    u = re.match(r"(?P<sch>[a-z]+)://(?:[^@/]*@)?(?P<h>[^:/]+)(?::(?P<p>\d+))?", s)
+    u = re.match(r"(?P<sch>[a-z][a-z0-9+.-]*)://(?:[^@/]*@)?(?P<h>[^:/]+)(?::(?P<p>\d+))?", s)
     if not u:
         return None
     default = 1080 if u.group("sch") == "socks5" else 80
@@ -280,7 +285,8 @@ class Upstream:
     def __init__(self, spec: str | None, own_port: int):
         self.spec = spec
         self.own_port = own_port
-        route = parse_upstream(spec) if spec else None
+        s = (spec or "").strip().lower()
+        route = None if s in ("", "direct", "none", "off") else parse_upstream(spec)
         if route and route[1] in ("127.0.0.1", "localhost", "::1") and route[2] == own_port:
             log(f"[网络] 上游 {spec} 指向自身端口，已回退直连")
             route = None
@@ -455,8 +461,10 @@ class Gateway:
                 ln.bind(("127.0.0.1", port))
                 ln.listen(256)
                 self.ln = ln
-                log(f"[监听] 本地网关 127.0.0.1:{port}（CONNECT + MITM）")
-                return port
+                # port=0 时真实端口由 OS 分配，必须回读 getsockname
+                actual = int(ln.getsockname()[1])
+                log(f"[监听] 本地网关 127.0.0.1:{actual}（CONNECT + MITM）")
+                return actual
             except OSError as exc:
                 last = exc
         raise SystemExit(f"[监听] 端口 {preferred}~{preferred+19} 全被占用：{last}")
@@ -1215,7 +1223,8 @@ _agy_gw_start
 
 
 def cmd_shell_init(args) -> int:
-    gw = os.path.abspath(__file__)
+    # realpath：软链调用（~/.local/bin/agylauncher）时也要指向真实文件，便于排查
+    gw = os.path.realpath(__file__)
     data = os.path.abspath(args.data_dir)
     block = (SHELL_BLOCK_TMPL
              .replace("__GW__", gw)
@@ -1241,6 +1250,15 @@ def cmd_shell_init(args) -> int:
     with open(rc, "w") as fh:
         fh.write(new)
     log(f"[zshrc] 已写入 {rc}；新开终端或 source 后，直接跑 agy 即可")
+    return 0
+
+
+def cmd_health(args) -> int:
+    info = probe_gateway(args.port)
+    if not info:
+        print(json.dumps({"ok": False, "port": args.port}, ensure_ascii=False))
+        return 1
+    print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1292,6 +1310,7 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("--install", action="store_true",
                     help="直接追加到 ~/.zshrc（幂等，已存在则先移除旧块）")
     sub.add_parser("stop", help="停掉常驻网关")
+    sub.add_parser("health", help="打印常驻网关的 health JSON（探活/复用）")
     return p
 
 
@@ -1329,6 +1348,8 @@ def main(argv: list[str]) -> int:
         return cmd_shell_init(args)
     if args.cmd == "stop":
         return cmd_stop(args)
+    if args.cmd == "health":
+        return cmd_health(args)
     return 2
 
 

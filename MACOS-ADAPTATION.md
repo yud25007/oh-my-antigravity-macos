@@ -4,7 +4,7 @@
 > 并且**同一套内核同时服务两个客户端**：Antigravity 桌面端（`Antigravity.app`）与 **Antigravity CLI（`agy`）**。
 >
 > 状态：**方案已落地验证**（本机 macOS 27.0.1 / arm64，2026-12-13）。
-> 代码见 [`poc/agy_macos_gateway.py`](poc/agy_macos_gateway.py)，一键验证见 [`poc/verify.sh`](poc/verify.sh)。
+> 代码见 [`agy_launcher.py`](agy_launcher.py)，一键验证见 [`verify.sh`](verify.sh)。
 
 ---
 
@@ -50,16 +50,16 @@
 
 ```bash
 # ① 自检（环境画像 + 注入后跑一次 agy models）
-python3 poc/agy_macos_gateway.py doctor
+python3 agy_launcher.py doctor
 
 # ② 用网关拉起桌面端（等价 Windows 的“启动 Antigravity”按钮）
-python3 poc/agy_macos_gateway.py launch-app --force
+python3 agy_launcher.py launch-app --force
 
 # ③ 用网关跑 CLI 单次对话
-python3 poc/agy_macos_gateway.py wrap -- agy -p "你的问题"
+python3 agy_launcher.py wrap -- agy -p "你的问题"
 
 # ④ 全量验证看板
-./poc/verify.sh --app
+./verify.sh --app
 ```
 
 ---
@@ -282,7 +282,7 @@ Windows 保留 `wslImpl`，macOS 提供 `containerImpl`（默认关闭）。**M4
 ### 4.2 为什么 CLI 值得优先
 - CLI（`agy`）在 macOS 上**独立可用**（`~/.local/bin/agy`，275 MB，含 `login/models/usage/mcp/plugin/acp/remote-control` 全套），
   不依赖桌面端；
-- CLI 的失败面**更小更好测**（纯 stdout + `--log-file`），适合做回归验证（`poc/verify.sh` 就是照这个设计的）；
+- CLI 的失败面**更小更好测**（纯 stdout + `--log-file`），适合做回归验证（`verify.sh` 就是照这个设计的）；
 - 桌面端与 CLI 共享 `~/.gemini/antigravity-cli` 与 `~/Library/Application Support/Antigravity`，
   **网关只需跑一次，两边同时受益**（E10 实测：桌面端起来后自动复用同一份已解锁状态）。
 
@@ -404,7 +404,7 @@ end
 
 | 里程碑 | 内容 | 产出 | 预估 | 状态 |
 | :-: | :--- | :--- | :--- | :-: |
-| **M0** | PoC 验证内核链路（Python） | `poc/agy_macos_gateway.py` + `poc/verify.sh`，CLI/桌面端双通（**10/10 PASS**） | — | ✅ **已完成** |
+| **M0** | PoC 验证内核链路（Python） | `agy_launcher.py` + `verify.sh`，CLI/桌面端双通（**10/10 PASS**） | — | ✅ **已完成** |
 | **M1** | Go 内核移植：`upstream`（scutil）+ `launcher`（.app/SingletonLock/exec）+ `config`（Library 路径）；`proxy/rewrite/cert/vault` 直接复用 | `internal/upstream/darwin.go`、`internal/launcher/darwin.go`、`internal/config/paths.go`；`go test ./...` 全绿；`--self-test` 通过 | 1 天 | ⬜ |
 | **M2** | CLI 形态：`serve` / `wrap` / `env` / `doctor` / `trust` / `install-agent` + LaunchAgent；`audit_binary.py` 的 FORBIDDEN 列表补 macOS 常量 | `dist/AgyLauncher`（universal）+ `verify.sh` 转成 `agylauncher selftest` | 1 天 | ⬜ |
 | **M3** | 分发：Homebrew tap + Release 资产（含 SHA-256/大小）+ `install.sh`（去 quarantine） | `brew install zc-zhangchen/tap/agylauncher` | 0.5 天 | ⬜ |
@@ -437,33 +437,38 @@ end
 ## 附录 A：文件清单
 
 ```
-anti/
-├── README.md                      # 索引 + 快速上手
-├── MACOS-ADAPTATION.md            # 本方案
+oh-my-antigravity-macos/
+├── README.md                      # 仓库门面（中文为主 + English TL;DR）
+├── MACOS-ADAPTATION.md            # 本方案（主文档）
+├── CHANGELOG.md
+├── LICENSE                        # MIT
+├── install.sh                     # 一键安装（软链 + shell-init + trust）
+├── uninstall.sh
+├── agy_launcher.py                # ★ 主程序：serve/wrap/launch-app/env/doctor/trust/shell-init/stop
+├── verify.sh                      # 验证看板（--cli-only / --app）
+├── pty_probe.py                   # 终端探针：抓伪终端渲染输出
+├── tests/test_core.py             # 纯逻辑单测（CI 可跑，不需 agy）
+├── .github/workflows/verify.yml   # macOS runner 回归
 ├── .gitignore
-├── data/                          # 便携模式数据
-│   ├── certs/{ca.crt,ca.key,leaf.key,leaf.<host>.crt}
-│   ├── logs/                      # run.log
-│   └── dump/                      # --dump 取证产物
-│       ├── init-raw.init.json / init-patched.init.json   # 资格响应原文 vs 改写后
-│       ├── stream-request.req.json                       # 流式请求体
-│       └── stream-response.resp.json                     # SSE 原样字节
-└── poc/
-    ├── agy_macos_gateway.py       # 内核等价物（serve / wrap / launch-app / env / doctor / trust）
-    ├── pty_probe.py               # 终端探针：在伪终端里跑 agy 并抓取渲染输出
-    └── verify.sh                  # 一键验证看板（--cli-only / --app）
+└── data/                          # 便携模式数据（gitignore）
+    ├── certs/{ca.crt,ca.key,leaf.key,leaf.<host>.crt}
+    ├── logs/serve.log
+    └── dump/                      # --dump 取证产物
+        ├── init-raw.init.json / init-patched.init.json   # 资格响应原文 vs 改写后
+        ├── stream-request.req.json                       # 流式请求体
+        └── stream-response.resp.json                     # SSE 原样字节
 ```
 
 ## 附录 B：终端输出实测（`agy` CLI 在终端能不能正常输出）
 
-探针：[`poc/pty_probe.py`](poc/pty_probe.py)（`pty.openpty` + `TIOCSWINSZ` 设终端尺寸，`--send "文本@延迟"` 自动键入，`--plain` 剥 ANSI）。
+探针：[`pty_probe.py`](pty_probe.py)（`pty.openpty` + `TIOCSWINSZ` 设终端尺寸，`--send "文本@延迟"` 自动键入，`--plain` 剥 ANSI）。
 
 ```bash
 # 交互 TUI（带网关）：12 秒启动 → 4 秒后回车 → 32 秒后发一句
-python3 poc/pty_probe.py --wait 45 --send "@4" --send "说一个字@30" --plain -- agy
+python3 pty_probe.py --wait 45 --send "@4" --send "说一个字@30" --plain -- agy
 
 # 只看渲染后的纯文本（等价人眼看到的屏幕）
-python3 poc/pty_probe.py --cols 80 --rows 24 --wait 40 --plain -- agy
+python3 pty_probe.py --cols 80 --rows 24 --wait 40 --plain -- agy
 ```
 
 | # | 场景 | 命令 | 结果 |

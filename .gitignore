@@ -1,6 +1,10 @@
-# 便携模式数据（本地根 CA / 日志 / --dump 取证）
+# 运行时数据（便携模式）：CA / 日志 / --dump 取证
 data/
 
 # Python
 __pycache__/
 *.pyc
+.venv/
+
+# 打包产物
+dist/

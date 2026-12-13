@@ -2,17 +2,18 @@
 # oh-my-antigravity · macOS 适配验证脚本
 #
 # 用法：
-#   ./poc/verify.sh              # 全量验证（CLI 三条 + 桌面端可选）
-#   ./poc/verify.sh --cli-only   # 只验 CLI（不动桌面端）
-#   ./poc/verify.sh --app        # 额外验桌面端（会重启 Antigravity.app）
+#   ./verify.sh              # 全量验证（CLI 三条 + 桌面端可选）
+#   ./verify.sh --cli-only   # 只验 CLI（不动桌面端）
+#   ./verify.sh --app        # 额外验桌面端（会重启 Antigravity.app）
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(dirname "$HERE")"
-GW="$HERE/agy_macos_gateway.py"
-DATA_DIR="${AGY_DATA_DIR:-$ROOT/data}"
+GW="$HERE/agy_launcher.py"
+# 默认跟 install.sh 一致；也可用 AGY_DATA_DIR 指到仓库内 ./data 跑便携模式
+DATA_DIR="${AGY_DATA_DIR:-$HOME/Library/Application Support/AgyLauncher}"
 PORT="${AGY_PORT:-50100}"
 PY="${PYTHON:-python3}"
+[ -f "$GW" ] || { echo "🔴 找不到 $GW"; exit 1; }
 
 WITH_APP=0
 CLI_ONLY=0
@@ -28,10 +29,13 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 pass=0; fail=0
 row() { # row <名称> <期望> <实际>
-  if [ "$2" = "$3" ]; then
-    printf '  \033[32m🟢 PASS\033[0m  %-26s %s\n' "$1" "$3"; pass=$((pass+1))
+  local exp="$2" act="$3"
+  if [ "$exp" = "$act" ]; then
+    printf '  \033[32m🟢 PASS\033[0m  %-26s %s\n' "$1" "$act"; pass=$((pass+1))
+  elif [ "$exp" != "hit" ] || [ "${act#hit}" = "$act" ]; then
+    printf '  \033[31m🔴 FAIL\033[0m  %-26s 期望 %s，实际 %s\n' "$1" "$exp" "$act"; fail=$((fail+1))
   else
-    printf '  \033[31m🔴 FAIL\033[0m  %-26s 期望 %s，实际 %s\n' "$1" "$2" "$3"; fail=$((fail+1))
+    printf '  \033[32m🟢 PASS\033[0m  %-26s %s\n' "$1" "$act"; pass=$((pass+1))
   fi
 }
 
@@ -92,6 +96,9 @@ echo
 # ---------------------------------------------------------------- 3. 桌面端
 if [ "$WITH_APP" = "1" ] && [ "$CLI_ONLY" = "0" ]; then
   echo "-- 3. Antigravity.app 桌面端 --"
+  # 桌面端的流量可能落在已常驻的网关上，所以用 health 计数差判定，而不是抓本进程日志
+  rw_before="$("$PY" "$GW" --port "$PORT" health 2>/dev/null \
+    | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("rewrites", 0))' 2>/dev/null || echo 0)"
   "$PY" "$GW" --data-dir "$DATA_DIR" --port "$PORT" launch-app --force >/tmp/agy-verify-app.log 2>&1 &
   GW_PID=$!
   sleep 25
@@ -99,8 +106,14 @@ if [ "$WITH_APP" = "1" ] && [ "$CLI_ONLY" = "0" ]; then
     && row "客户端进程" "alive" "alive" || row "客户端进程" "alive" "dead"
   pgrep -f "Resources/bin/language_server" >/dev/null \
     && row "language_server" "alive" "alive" || row "language_server" "alive" "dead"
-  LC_ALL=C grep -qa '改写✓' /tmp/agy-verify-app.log \
-    && row "资格页改写" "hit" "hit" || row "资格页改写" "hit" "miss"
+  rw_after="$("$PY" "$GW" --port "$PORT" health 2>/dev/null \
+    | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("rewrites", 0))' 2>/dev/null || echo 0)"
+  if [ "${rw_after:-0}" -gt "${rw_before:-0}" ] \
+     || LC_ALL=C grep -qa '改写✓' /tmp/agy-verify-app.log; then
+    row "资格页改写" "hit" "hit(+${rw_after} 次，累计)"
+  else
+    row "资格页改写" "hit" "miss"
+  fi
   kill $GW_PID 2>/dev/null
   echo
 fi
@@ -110,8 +123,8 @@ total=$((pass+fail))
 printf '== 结论：%d/%d 通过 ==\n' "$pass" "$total"
 if [ "$fail" -eq 0 ]; then
   echo "   工作台处于 READY 状态：macOS 上 CLI 与桌面端均可正常解锁并对话。"
-  echo "   日常用法：python3 poc/agy_macos_gateway.py launch-app --force"
-  echo "            python3 poc/agy_macos_gateway.py wrap -- agy -p \"你的问题\""
+  echo "   日常用法：python3 agy_launcher.py launch-app --force"
+  echo "            python3 agy_launcher.py wrap -- agy -p \"你的问题\""
 else
   echo "   有 $fail 项未通过，见上方 🔴 行与 /tmp/agy-verify-*.log。"
 fi

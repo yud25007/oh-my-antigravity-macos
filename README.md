@@ -1,114 +1,89 @@
-# anti · oh-my-antigravity 的 macOS 适配
+# oh-my-antigravity · macOS
 
-把 Windows 单文件启动助手 **[oh-my-antigravity](https://github.com/zc-zhangchen/oh-my-antigravity)**（`AgyLauncher.exe`）
-搬到 macOS，并让**同一套内核同时服务 Antigravity 桌面端与 Antigravity CLI（`agy`）**。
+[![verify](https://github.com/yud25007/oh-my-antigravity-macos/actions/workflows/verify.yml/badge.svg)](../../actions/workflows/verify.yml)
+![macOS](https://img.shields.io/badge/macOS-13%2B-lightgrey)
+![python](https://img.shields.io/badge/python-3.10%2B-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
 
-> 上游解决的问题：Google 账号服务条款归属地为「中国」时，登录后被整页资格页拦截
-> —— `Sorry, this account is ineligible to use Antigravity`。
-> 手法：**不改客户端**（不动 `app.asar` / 系统根证书库），靠「环境变量 + 本地 CONNECT 转发 + 本地私有 CA + 资格页 JSON 改写」。
+**Antigravity 桌面端 + Antigravity CLI（`agy`）的 macOS 启动助手** —— 解决 Google 账号服务条款归属地为「中国」时，
+登录后被整页资格页拦截的问题：
+
+```
+Sorry, this account is ineligible to use Antigravity, because it is not
+currently available in your location.
+```
+
+**零改包**：不动 `Antigravity.app`、不改 `app.asar`、不污染系统证书库；
+靠「本地 CONNECT 网关 + 本地私有 CA + 资格页 JSON 改写 + 环境变量注入」，
+官方客户端自动更新也不失效。
+
+> 上游对照：[`zc-zhangchen/oh-my-antigravity`](https://github.com/zc-zhangchen/oh-my-antigravity)（Windows 单文件 `AgyLauncher.exe`，Go，零第三方依赖）。
+> 本仓库是它的 **macOS 移植 + CLI 支持**，方案与实测细节见 [`MACOS-ADAPTATION.md`](MACOS-ADAPTATION.md)。
 
 ---
 
-## 文件
+## English TL;DR
 
-| 文件 | 说明 |
-| :--- | :--- |
-| **[`MACOS-ADAPTATION.md`](MACOS-ADAPTATION.md)** | ★ 主方案：架构映射表、CLI 双形态设计、五个实测坑、三条分发路线、里程碑 |
-| [`poc/agy_macos_gateway.py`](poc/agy_macos_gateway.py) | 已验证的内核等价物（Python，标准库 + `cryptography`）：`serve` / `wrap` / `launch-app` / `env` / `doctor` / `trust` |
-| [`poc/verify.sh`](poc/verify.sh) | 一键验证看板（`--cli-only` / `--app`），当前 **10/10 PASS** |
-| [`poc/pty_probe.py`](poc/pty_probe.py) | 终端探针：在伪终端里跑 `agy` 并抓取渲染输出（`--send "文本@延迟"` 自动键入、`--plain` 剥 ANSI） |
+`agy` (the Antigravity CLI) and `language_server` (the desktop backend) share the same protocol surface:
+same host (`daily-cloudcode-pa.googleapis.com`), same RPCs (`loadCodeAssist` / `onboardUser` /
+`fetchAvailableModels` / `ineligibleTiers`), and **both binaries contain `AGY_LLM_GATEWAY_PROXY_URL` /
+`AGY_CA_CERT` / `AGY_LLM_GATEWAY_CA_CERT` / `AGY_PROXY_STRICT_SSL` / `USE_AICODE`**.
+So the Windows launcher's injection mechanism ports to the CLI unchanged — one local gateway serves both.
 
-常用子命令：`shell-init`（装进 `.zshrc`，开终端自启）· `wrap`（包一层跑）· `launch-app`（拉桌面端）·
-`serve` / `stop`（常驻/停掉）· `env`（只打印 export）· `doctor`（自检）· `trust`（装钥匙串）。
-| `data/` | 便携模式数据：本地根 CA、日志、`--dump` 取证产物 |
+```bash
+./install.sh                    # symlink + ~/.zshrc autostart + keychain trust
+# open a new terminal, then:
+agy models && agy usage && agy -p "hello"
+agylauncher launch-app --force  # or launch the desktop app through the gateway
+```
+
+Verified on macOS 27.0.1 / arm64 with Antigravity 2.40.0: `verify.sh --app` → **10/10 PASS**.
 
 ---
 
 ## 30 秒上手
 
-### 推荐：已装好——新开终端直接跑 `agy`
-
-> ✅ **本机已完成安装**（~/.zshrc 已写入自启块，CA 已进登录钥匙串，并已建
-> `~/.local/bin/agylauncher` 软链）。下面只是重装/换机器时的做法。
-
 ```bash
-cd /Users/dong/Desktop/chat/anti
-ln -sf "$PWD/poc/agy_macos_gateway.py" ~/.local/bin/agylauncher      # 可选：全局命令
-agylauncher shell-init --install                                     # 写入 ~/.zshrc（幂等）
-agylauncher trust                                                    # CA 进钥匙串（可选）
+git clone <this repo> && cd oh-my-antigravity-macos
+./install.sh            # ① 软链 agylauncher ② CA 进钥匙串 ③ 写 ~/.zshrc 自启块
 ```
 
-然后**新开一个终端窗口**，直接：
+然后**新开一个终端窗口**：
 
 ```bash
-agy models          # 模型列表
-agy usage           # 配额
-agy                 # 交互 TUI
-agy -p "你的问题"    # 单次问答
+agy                     # 交互 TUI
+agy models              # 模型列表
+agy usage               # 配额
+agy -p "你的问题"        # 单次问答
 ```
 
-> 自启块做的事：`nc -z` 探 50100 → 没人监听就 `nohup … serve` 自启（并轮询等就绪）
-> → `eval "$(… env)"` 注入 `AGY_LLM_GATEWAY_PROXY_URL` / `AGY_CA_CERT` / `NO_PROXY` / `USE_AICODE`。
-> 已验证：新开交互式 zsh 里三条命令全通。
+自启块的逻辑：`nc -z` 探 50100 → 没人监听就 `nohup … serve` 自启（轮询等就绪）→
+`eval "$(… env)"` 注入 `AGY_LLM_GATEWAY_PROXY_URL` / `AGY_CA_CERT` / `NO_PROXY` / `USE_AICODE`。
 
-**卸掉/重装**：`shell-init --install` 幂等（只替换旧块）；删掉 `~/.zshrc` 里
-`# >>> agy-launcher … >>>` 到 `# <<< agy-launcher <<<` 那段即可卸载。
-
-### 单网关约定（wrap / launch-app 会复用常驻网关）
-
-`wrap` 与 `launch-app` 不再各起一个网关：先请求 `GET /__agy/health` 探活，
-探到就**直接复用**并沿用它的 CA（日志：`[复用] 已有网关 127.0.0.1:50100（pid=…，资格改写 N 次）`）；
-探不到才自启。因此全机只会有一个网关，不会出现 50100/50101 两套 CA 错配。
-
-### 临时用法 A：包一层跑（不改 shell）
+### 不改 shell 的三种用法
 
 ```bash
-agylauncher wrap -- agy models
-agylauncher wrap -- agy -p "你的问题"
+agylauncher wrap -- agy models          # 包一层跑（自动起/复用网关）
+agylauncher launch-app --force          # 拉起 Antigravity.app（自动退旧实例）
+agylauncher serve &                     # 自己常驻，再 eval "$(agylauncher env)"
+agylauncher stop                        # 停掉常驻网关
 ```
 
-### 临时用法 B：自己起网关 + eval
+### 辅助命令
 
 ```bash
-agylauncher serve        # 前台常驻（默认目录 ~/Library/Application Support/AgyLauncher）
-agylauncher stop         # 停掉（按端口 lsof 杀）
-eval "$(agylauncher env)"
-agy models
+agylauncher doctor                      # 环境画像 + 注入后跑一次 agy models
+agylauncher trust                       # 本地 CA 装进登录钥匙串（curl/git 也信任）
+agylauncher shell-init                  # 只打印自启块（不写入）
+curl -s localhost:50100/__agy/health    # 探活：pid/uptime/connects/rewrites/ca
+./verify.sh --app                       # 全量验证看板（10/10 PASS）
+./verify.sh --cli-only                  # 只验 CLI
+python3 pty_probe.py --wait 45 --send "@4" --send "说一个字@30" --plain -- agy
 ```
-
-### 拉起桌面端（不是 CLI）
-
-```bash
-agylauncher launch-app --force
-```
-
-### 其它
-
-```bash
-agylauncher doctor       # 自检：环境画像 + 注入后跑一次 agy models
-agylauncher trust        # 把本地 CA 装进登录钥匙串（让 curl/git 也信任）
-agylauncher shell-init   # 只看自启块内容（不写入）
-./poc/verify.sh --app    # 全量验证看板（当前 10/10 PASS）
-python3 poc/pty_probe.py --wait 45 --send "@4" --send "说一个字@30" --plain -- agy   # 终端渲染探针
-```
-
-> `agylauncher` = `~/.local/bin/agylauncher` → `poc/agy_macos_gateway.py` 的软链（建一次即可）。
-> 探活接口：`curl -s http://127.0.0.1:50100/__agy/health` 返回
-> `{ok, service, port, pid, uptime_s, connects, rewrites, tunnels, errors, last_init, upstream, ca}`。
-
-### 参数速查
-
-| 参数 | 默认 | 说明 |
-| :--- | :--- | :--- |
-| `--data-dir` | `~/Library/Application Support/AgyLauncher` | 证书/日志/配置目录；**同级有 `data/` 则自动转便携模式** |
-| `--port` | `50100` | 被占自动 +1，实际端口回写日志 |
-| `--upstream` | `auto` | `auto`（系统代理→环境变量→直连）/ `direct` / `http://127.0.0.1:7890` / `socks5://…` |
-| `--relaxed-cert` | off | 宽松证书模式：改注入 `AGY_PROXY_STRICT_SSL=false` |
-| `--quiet` / `--dump` / `--no-rewrite` / `--passthrough` | off | 排障开关（`--dump` 落盘资格响应原文/改写后/SSE 原字节） |
 
 ---
 
-## 已验证结论（macOS 27.0.1 / arm64）
+## 实测结论（macOS 27.0.1 / arm64 / Antigravity 2.40.0）
 
 | 场景 | 无网关 | 有网关 |
 | :--- | :--- | :--- |
@@ -116,32 +91,90 @@ python3 poc/pty_probe.py --wait 45 --send "@4" --send "说一个字@30" --plain 
 | `agy usage` | 🔴 同上 | 🟢 配额 4 行 |
 | `agy -p "…"` | 🔴 同上 | 🟢 `status: SUCCESS`、`step_update state: DONE` |
 | `Antigravity.app` | 🟡 资格页拦截 | 🟢 `language_server` 连入网关，正常对话 |
+| 交互 TUI | 🟡 顶部 `⚠ Eligibility Check` | 🟢 无警告，spinner/颜色/边框/CJK 正常 |
 
-**终端输出实测（T1–T12，详见方案附录 B）：** 交互 TUI / print 模式 / 子命令三种形态均正常——
-无网关时 TUI 顶部出 `⚠ Eligibility Check`，走网关后消失；182 条 CSI / 126 条 SGR 颜色 / braille spinner /
-box-drawing / CJK 全部正常；80×24 窄终端不错行；`> f` 重定向、`| head` 管道、`< /dev/null`、
-`TERM=dumb` / `NO_COLOR=1` / `LC_ALL=C` 均不报错。
+三条关键证据：
 
-关键机制（E1～E11 详见方案 §2）：
+1. `strings agy` 命中 `AGY_LLM_GATEWAY_PROXY_URL` / `AGY_CA_CERT` / `USE_AICODE` → **CLI 原生支持**；
+2. 把该变量指向死端口 `127.0.0.1:9`，错误从 eligibility 变成 `timed out` → **决定性证明 CLI 真的读它**；
+3. 只给系统代理（`HTTPS_PROXY=:7897`）**不够**，必须本地 CA + MITM + 资格页改写。
 
-1. `agy` 二进制里确实存在 `AGY_LLM_GATEWAY_PROXY_URL` / `AGY_CA_CERT` / `AGY_LLM_GATEWAY_CA_CERT` / `AGY_PROXY_STRICT_SSL` / `USE_AICODE`
-   → **Windows 的注入机制原样适用于 CLI**；
-2. `AGY_LLM_GATEWAY_PROXY_URL=http://127.0.0.1:9`（死端口）会让错误从 eligibility 变成 timeout
-   → **决定性证明 CLI 真的读这个变量**；
-3. 光有系统代理不够（`HTTPS_PROXY=…:7897` 仍失败），**必须本地 CA + MITM + 资格页改写**；
-4. 桌面端必须 `exec` `.app/Contents/MacOS/Antigravity` 内层二进制，`open -a` 会吞环境变量。
+终端输出实测 T1–T12（含 80×24 窄终端、非 TTY 重定向、管道 SIGPIPE、`TERM=dumb` / `NO_COLOR` / `LC_ALL=C`）见
+[`MACOS-ADAPTATION.md` 附录 B](MACOS-ADAPTATION.md#附录-b终端输出实测agy-cli-在终端能不能正常输出)。
 
 ---
 
-## 下一步（Go 版移植）
+## 工作原理
 
-| 里程碑 | 内容 | 预估 |
-| :-: | :--- | :--- |
-| M0 | PoC 验证内核链路 | ✅ 已完成 |
-| M1 | `upstream`→`scutil --proxy`、`launcher`→`.app`/`SingletonLock`/`exec`、`config`→`~/Library/Application Support` | 1 天 |
-| M2 | CLI 形态 `serve/wrap/env/doctor/trust/install-agent` + LaunchAgent | 1 天 |
-| M3 | Homebrew tap + Release 资产（名称/大小/SHA-256） | 0.5 天 |
-| M4 | 菜单栏 App（Swift 外壳）或纯 Go+cgo 托盘；WSL→容器 remote 抽象 | 2～3 天 |
+```
+agy / Antigravity.app
+   │  AGY_LLM_GATEWAY_PROXY_URL=http://127.0.0.1:50100
+   ▼
+本地网关（127.0.0.1:50100，占用自动 +1）
+   ├── host ∈ {daily-cloudcode-pa, cloudcode-pa}(+sandbox) ─▶ MITM
+   │       ① 本地根 CA 按 SNI 动态签叶证书，终结 TLS
+   │       ② 转发到真端（gzip/deflate 解压）
+   │       ③ 命中 :loadCodeAssist / :onboardUser ─▶ 改写 JSON：
+   │            · ineligibleTiers 剥离 tierId ∈ {"", free-tier}（空则删键）
+   │            · allowedTiers 补 {id: free-tier, name: Antigravity}
+   │       ④ 其余（含 SSE 流）原样直通，chunked 分帧
+   └── 其它 host（www / play / aicode / …）────────────▶ 透明 CONNECT 隧道
+                                                          （上游 = 系统代理 / 手填 / 直连）
+```
 
-`internal/proxy`、`internal/rewrite`、`internal/cert`、`internal/vault` 四个包 **零改动复用**；
-唯一需要重写的是 `internal/ui`（Win32 + GDI 窗口/托盘/DPI，约 1450 行）。详见方案 §3、§6。
+完整架构映射表（Win32 → macOS 逐文件替换）、5 个实测坑、3 条分发路线、M0–M5 里程碑：
+**[`MACOS-ADAPTATION.md`](MACOS-ADAPTATION.md)**。
+
+---
+
+## 仓库结构
+
+```
+├── agy_launcher.py       ★ 主程序（serve/wrap/launch-app/env/doctor/trust/shell-init/stop）
+├── verify.sh             验证看板（--cli-only / --app）
+├── pty_probe.py          伪终端探针（验证 TUI 渲染）
+├── install.sh            一键安装
+├── uninstall.sh          一键卸载（不动 agy 与客户端）
+├── tests/test_core.py    纯逻辑单测（15 项，不需 agy）
+├── .github/workflows/    CI（macOS + ubuntu 跑编译/单测/doctor）
+├── MACOS-ADAPTATION.md   主方案文档
+├── CHANGELOG.md
+├── LICENSE               MIT
+└── data/                 运行时数据（gitignore）：certs / logs / dump
+```
+
+---
+
+## 环境要求
+
+| 项 | 要求 |
+| :--- | :--- |
+| 系统 | macOS 13+（本机验证 27.0.1 / arm64；Intel 未测） |
+| Python | 3.10+（本机 3.15） |
+| 依赖 | 标准库 + `cryptography`（仅签证书；装不上可用 `--relaxed-cert` 兜底） |
+| Antigravity | `Antigravity.app`（桌面端）与/或 `agy`（CLI，`agy install` 装到 `~/.local/bin`） |
+| 网络 | 能访问 Google 账号服务（系统代理 / TUN / 直连均可） |
+
+数据目录默认 `~/Library/Application Support/AgyLauncher`；
+**同级存在 `data/` 目录即自动切便携模式**（对齐上游 `%APPDATA%` + `./data` 的双模式设计）。
+
+---
+
+## 排障
+
+| 症状 | 处理 |
+| :--- | :--- |
+| 进入主界面但 403 / 拉不到模型 | 账号云端未赋权，本地改写替代不了服务端；换账号或合规 GCP 项目 |
+| 本地证书握手失败 | `agylauncher --relaxed-cert wrap -- agy models` 试一次；或 `agylauncher trust` |
+| 50100 被占 | 自动 +1，实际端口在日志与 `health` 里 |
+| 桌面端没生效 | 客户端有单实例保护：`agylauncher launch-app --force` |
+| 新终端 `agy` 仍报资格 | 确认 `~/.zshrc` 里有自启块；`agylauncher shell-init --install` 重装 |
+| 想全机器信任本地 CA | `agylauncher trust`（写登录钥匙串，`curl`/`git`/`python` 都受益） |
+
+---
+
+## 致谢与许可
+
+- 上游：[`zc-zhangchen/oh-my-antigravity`](https://github.com/zc-zhangchen/oh-my-antigravity)
+  —— 常量、RPC 名与改写规则来自其 `internal/vault` 加密字符串表与 `internal/rewrite`。
+- 许可：[MIT](LICENSE)（上游未声明 LICENSE，本仓库对自己新增的 macOS 部分采用 MIT）。
